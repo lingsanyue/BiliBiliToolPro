@@ -1,0 +1,66 @@
+```yaml
+  name: bilibili-daily
+
+on:
+  workflow_dispatch: # 手动触发按钮
+  schedule:
+    # Actions 的 cron 只认 UTC，北京时间 = UTC + 8。
+    # '15 16 * * *' = UTC 16:15 = 北京时间 00:15（凌晨错峰，已避开整点高峰）。
+    # GitHub schedule 高峰期可能延迟 15-30 分钟，属正常现象。
+    - cron: '15 16 * * *'
+
+# 最小权限，仅读取代码
+permissions:
+  contents: read
+
+# 同一时间只允许一个实例；重复触发时自动取消旧实例，防止重复执行
+concurrency:
+  group: bilibili-daily
+  cancel-in-progress: true
+
+jobs:
+  run-bilibili-daily:
+    runs-on: ubuntu-latest
+    # 任务实测全程约 10-12 分钟（含 B 站接口间隔 10 秒/次 + 大会员观看 1 分钟 + 分享调用），
+    # 加上随机睡眠最长 5 分钟，留 20 分钟余量防止 runner 挂死
+    timeout-minutes: 20
+
+    # 注意：env 必须放在 job 级（不能只放 Run 步骤）——
+    # HUSKY=0 需要在 Build 步骤就生效，否则 restore 阶段会联网安装 Husky 工具
+    env:
+      # 跳过仓库 csproj 内嵌的 Husky git-hook 安装 target，避免 restore 阶段联网装工具
+      HUSKY: '0'
+
+      # ===== Cookie（必填，第 3 节 Secret #1）=====
+      Ray_BiliBiliCookies__1: ${{ secrets.COOKIESTR }}
+
+      # ===== Daily 任务开关 =====
+      Ray_DailyTaskConfig__NumberOfCoins: ${{ secrets.RAY_DAILY_NUMBEROFCOINS }}      # 0 = 关闭投币
+      Ray_DailyTaskConfig__IsWatchVideo: ${{ secrets.RAY_DAILY_ISWATCHVIDEO }}        # true = 开启观看
+      Ray_DailyTaskConfig__IsShareVideo: ${{ secrets.RAY_DAILY_ISSHAREVIDEO }}        # true = 开启分享
+      Ray_DailyTaskConfig__SelectLike: ${{ secrets.RAY_DAILY_SELECTLIKE }}            # false = 关闭投币时点赞
+      Ray_VipPrivilegeConfig__IsEnable: ${{ secrets.RAY_VIP_PRIVILEGE_ENABLED }}      # false = 关闭 B 币券权益领取
+      Ray_ChargeTaskConfig__IsEnable: ${{ secrets.RAY_CHARGE_TASK_ENABLED }}          # false = 双保险关充电
+      Ray_Silver2CoinTaskConfig__IsEnable: ${{ secrets.RAY_SILVER2COIN_ENABLED }}     # false = 双保险关银瓜子
+
+      # ===== 安全（风控保护）=====
+      Ray_Security__RandomSleepMaxMin: ${{ secrets.RAY_SECURITY_RANDOMSLEEPMAXMIN }}  # 5 = 运行前随机睡 1-5 分钟
+
+    steps:
+      - name: Checkout 源码
+        uses: actions/checkout@v7
+
+      - name: 安装 .NET 10 SDK
+        uses: actions/setup-dotnet@v6
+        with:
+          # 当前 main 分支 TargetFramework=net10.0，global.json 要求 >= 10.0.300，
+          # '10.0.x' 会解析为最新 feature 版本，与上游仓库自身 CI 配置一致
+          dotnet-version: '10.0.x'
+
+      - name: Build
+        run: |
+          dotnet restore ./src/Ray.BiliBiliTool.Console
+          dotnet build ./src/Ray.BiliBiliTool.Console --configuration Release --no-restore
+
+      - name: Run Bilibili Tasks
+        run: dotnet ./src/Ray.BiliBiliTool.Console/bin/Release/net10.0/Ray.BiliBiliTool.Console.dll --runTasks="Daily&VipBigPoint"
