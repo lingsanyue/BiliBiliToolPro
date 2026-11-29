@@ -45,9 +45,6 @@ jobs:
       # ===== 安全（风控保护）=====
       Ray_Security__RandomSleepMaxMin: ${{ secrets.RAY_SECURITY_RANDOMSLEEPMAXMIN }}  # 5 = 运行前随机睡 1-5 分钟
 
-      # ===== 企业微信推送（第 3 节 Secret #10，前提：完成第 4 节步骤 A 的依赖修复）=====
-      Ray_Serilog__WriteTo__4__Args__webHookUrl: ${{ secrets.WECOM_WEBHOOK }}  # 运行结果摘要推送到群机器人
-
     steps:
       - name: Checkout 源码
         uses: actions/checkout@v7
@@ -65,4 +62,82 @@ jobs:
           dotnet build ./src/Ray.BiliBiliTool.Console --configuration Release --no-restore
 
       - name: Run Bilibili Tasks
-        run: dotnet ./src/Ray.BiliBiliTool.Console/bin/Release/net10.0/Ray.BiliBiliTool.Console.dll --runTasks="Daily&VipBigPoint"
+        run: |
+          set -o pipefail
+          dotnet ./src/Ray.BiliBiliTool.Console/bin/Release/net10.0/Ray.BiliBiliTool.Console.dll --runTasks="Daily&VipBigPoint" 2>&1 | tee run.log
+
+      - name: Push summary to WeCom
+        if: always()
+        env:
+          WECOM_WEBHOOK: ${{ secrets.WECOM_WEBHOOK }}
+        run: |
+          LOG="run.log"
+          WEBHOOK="${WECOM_WEBHOOK:-}"
+          if [ ! -f "$LOG" ]; then echo "push skip: $LOG 不存在"; exit 0; fi
+          if [ -z "$WEBHOOK" ]; then echo "push skip: WECOM_WEBHOOK 未配置"; exit 0; fi
+
+          # ---- 提取关键行（未命中显示 —）----
+          sleep_min=$(grep -oE '随机休眠[0-9]+分钟' "$LOG" | head -1 | sed 's/随机休眠//;s/分钟//')
+          [ -z "$sleep_min" ] && sleep_min="0"
+          vip_status=$(grep -oE '【会员状态】[^ ]+' "$LOG" | head -1 | sed 's/^.*】//')
+          coin=$(grep -oE '【硬币余额】[0-9.]+' "$LOG" | head -1 | sed 's/^.*】//')
+          lv6=$(grep -oE '【距升级Lv6】[^ ]+' "$LOG" | head -1 | sed 's/^.*】//;s/^预计//')
+          login_exp=$(grep -oE '登录成功，经验\+[0-9]+' "$LOG" | head -1 | sed 's/.*经验+//')
+          vip_exp=$(grep -oE '领取成功，经验\+[0-9]+' "$LOG" | head -1 | sed 's/.*经验+//')
+          bigpt=$(grep -oE '当前经验：[0-9]+' "$LOG" | tail -1 | sed 's/.*：//')
+
+          [ -z "$vip_status" ] && vip_status="—"
+          [ -z "$coin" ] && coin="—"
+          [ -z "$lv6" ] && lv6="—" || lv6="预计${lv6}"
+          [ -z "$bigpt" ] && bigpt="—"
+          if [ -n "$login_exp" ]; then login_line="登录成功，经验+${login_exp}"; else login_line="登录：未执行"; fi
+          if [ -n "$vip_exp" ]; then vip_line="大会员经验观看，领取+${vip_exp}"; else vip_line="大会员经验观看：未领取"; fi
+
+          if grep -q '视频播放成功' "$LOG"; then
+            w=$(grep -oE '视频播放成功.*' "$LOG" | head -1 | grep -oE '经验\+[0-9]+')
+            watch_line="观看视频，${w}"
+          elif grep -q '今天已经观看过了' "$LOG"; then
+            watch_line="观看视频：今日已完成"
+          else
+            watch_line="观看视频：未执行"
+          fi
+
+          if grep -q '视频分享成功' "$LOG"; then
+            s=$(grep -oE '视频分享成功.*' "$LOG" | head -1 | grep -oE '经验\+[0-9]+')
+            share_line="分享视频，${s}"
+          elif grep -q '视频分享被-403拒绝' "$LOG"; then
+            share_line="分享视频：被风控跳过（次日自动恢复）"
+          elif grep -q '今天已经分享过了' "$LOG"; then
+            share_line="分享视频：今日已完成"
+          else
+            share_line="分享视频：未执行"
+          fi
+
+          if grep -q 'Cookie 已过期' "$LOG"; then
+            status='<font color="warning">Cookie 已过期，任务被跳过，请更新 COOKIESTR</font>'
+          elif grep -q '程序异常终止' "$LOG"; then
+            status='<font color="warning">程序异常终止，请查 Actions 日志</font>'
+          elif grep -q '运行结束' "$LOG"; then
+            status='<font color="info">正常完成</font>'
+          else
+            status='<font color="warning">未见“运行结束”，可能超时，请查 Actions 日志</font>'
+          fi
+
+          content="**BiliBiliToolPro 运行报告**
+          状态：${status}
+          随机休眠：${sleep_min} 分钟
+          会员状态：${vip_status}
+          硬币余额：${coin}
+          距升级Lv6：${lv6}
+          ---------- 任务 ----------
+          ${login_line}
+          ${watch_line}
+          ${share_line}
+          ${vip_line}
+          大积分当前经验：${bigpt}"
+
+          json=$(jq -n --arg c "$content" '{msgtype:"markdown",markdown:{content:$c}}')
+          echo "---- 推送内容预览 ----"
+          echo "$content"
+          echo "----------------------"
+          echo "$json" | curl -s -m 10 -X POST "$WEBHOOK" -H 'Content-Type: application/json' -d @- || echo "推送失败（不影响任务结果）"
