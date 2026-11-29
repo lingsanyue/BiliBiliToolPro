@@ -45,6 +45,9 @@ jobs:
       # ===== 安全（风控保护）=====
       Ray_Security__RandomSleepMaxMin: ${{ secrets.RAY_SECURITY_RANDOMSLEEPMAXMIN }}  # 5 = 运行前随机睡 1-5 分钟
 
+      # ===== 企业微信推送（第 3 节 Secret #10，前提：完成第 4 节步骤 A 的依赖修复）=====
+      Ray_Serilog__WriteTo__4__Args__webHookUrl: ${{ secrets.WECOM_WEBHOOK }}  # 运行结果摘要推送到群机器人
+
     steps:
       - name: Checkout 源码
         uses: actions/checkout@v7
